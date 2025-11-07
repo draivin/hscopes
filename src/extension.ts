@@ -11,7 +11,7 @@ import * as api from './hscopes';
 const wasmBin = fs.readFileSync(
   path.join(__dirname, '../../node_modules/vscode-oniguruma/release/onig.wasm')
 ).buffer;
-const vscodeOnigurumaLib = oniguruma.loadWASM(wasmBin).then(() => {
+const vscodeOnigurumaLib = oniguruma.loadWASM(wasmBin as ArrayBuffer).then(() => {
   return {
     createOnigScanner: (sources: any) => oniguruma.createOnigScanner(sources),
     createOnigString: (s: any) => oniguruma.createOnigString(s),
