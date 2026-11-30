@@ -1,139 +1,183 @@
 import * as vscode from 'vscode';
-import * as textUtil from './text-util';
 import * as api from './hscopes';
 import * as tm from 'vscode-textmate';
 
+interface LineRange {
+  start: number;
+  end: number;
+}
+
+const WARMUP_BUDGET_MS = 8;
+const WARMUP_LINE_LIMIT = 512;
+// A large paste must not pass an arbitrarily large spread as function arguments.
+const SPLICE_INSERT_LIMIT = 4096;
+
 export class DocumentController implements vscode.Disposable {
-  private subscriptions: vscode.Disposable[] = [];
+  // Entries are aligned to the current document. Only the prefix before the first
+  // dirty range is valid, since an earlier edit can change the incoming state.
+  private lines: (tm.ITokenizeLineResult | undefined)[] = [];
+  private dirty: LineRange[] = [];
+  private version: number;
+  private warmup: NodeJS.Immediate | undefined;
 
-  // Stores the state for each line
-  private grammarState: tm.StateStack[] = [];
-  private grammar: tm.IGrammar;
-
-  public constructor(
-    doc: vscode.TextDocument,
-    textMateGrammar: tm.IGrammar,
-    private document = doc
+  constructor(
+    private readonly document: vscode.TextDocument,
+    private readonly grammar: Pick<tm.IGrammar, 'tokenizeLine'>
   ) {
-    this.grammar = textMateGrammar;
-
-    // Parse whole document
-    const docRange = new vscode.Range(0, 0, this.document.lineCount, 0);
-    this.reparsePretties(docRange);
-
-    this.subscriptions.push(
-      vscode.workspace.onDidChangeTextDocument((e) => {
-        if (e.document == this.document) this.onChangeDocument(e);
-      })
-    );
+    this.refresh();
   }
 
-  public dispose() {
-    this.subscriptions.forEach((s) => s.dispose());
+  dispose() {
+    if (this.warmup) clearImmediate(this.warmup);
+    this.warmup = undefined;
   }
 
-  private refreshTokensOnLine(line: vscode.TextLine): {
-    tokens: tm.IToken[];
-    invalidated: boolean;
-  } {
-    if (!this.grammar) return { tokens: [], invalidated: false };
-    const prevState = this.grammarState[line.lineNumber - 1] || null;
-    const lineTokens = this.grammar.tokenizeLine(line.text, prevState);
-    const invalidated =
-      !this.grammarState[line.lineNumber] ||
-      !lineTokens.ruleStack.equals(this.grammarState[line.lineNumber]);
-    this.grammarState[line.lineNumber] = lineTokens.ruleStack;
-    return { tokens: lineTokens.tokens, invalidated: invalidated };
+  refresh() {
+    this.version = this.document.version;
+    this.lines = new Array(this.document.lineCount);
+    this.dirty = [{ start: 0, end: this.document.lineCount - 1 }];
+    this.warmSlice();
   }
 
-  public getScopeAt(position: vscode.Position): api.Token | null {
-    if (!this.grammar) return null;
+  warmForCursor(line: number) {
+    if (this.dirty[0]?.start <= line) this.warmSlice(line);
+  }
+
+  getScopeAt(position: vscode.Position): api.Token | null {
+    if (this.version !== this.document.version) return null;
     position = this.document.validatePosition(position);
-    const state = this.grammarState[position.line - 1] || null;
-    const line = this.document.lineAt(position.line);
-    const tokens = this.grammar.tokenizeLine(line.text, state);
-    for (let t of tokens.tokens) {
-      if (t.startIndex <= position.character && position.character < t.endIndex)
-        return {
-          range: new vscode.Range(position.line, t.startIndex, position.line, t.endIndex),
-          text: line.text.substring(t.startIndex, t.endIndex),
-          scopes: t.scopes,
-        };
-    }
-    // FIXME: No token matched, return last token in the line.
-    let lastToken = tokens.tokens[tokens.tokens.length - 1];
+    // Keep the synchronous API usable even if a caller reaches a cold line.
+    while (this.dirty[0]?.start <= position.line) this.tokenizeNextLine();
+    const tokens = this.lines[position.line].tokens;
+    const token = tokens.find((item) =>
+      item.startIndex <= position.character && position.character < item.endIndex
+    ) ?? tokens[tokens.length - 1];
+    if (!token) return null;
+
     return {
-      range: new vscode.Range(
-        position.line,
-        lastToken.startIndex,
-        position.line,
-        lastToken.endIndex
-      ),
-      text: line.text.substring(lastToken.startIndex, lastToken.endIndex),
-      scopes: lastToken.scopes,
+      range: new vscode.Range(position.line, token.startIndex, position.line, token.endIndex),
+      text: this.document.lineAt(position.line).text.substring(token.startIndex, token.endIndex),
+      // Callers own the returned scopes, even though the tokens are now cached.
+      scopes: token.scopes.slice(),
     };
   }
 
-  private reparsePretties(range: vscode.Range): void {
-    range = this.document.validateRange(range);
+  applyChanges(changes: readonly vscode.TextDocumentContentChangeEvent[]) {
+    if (this.version === this.document.version) return;
+    if (changes.length === 0) {
+      this.refresh();
+      return;
+    }
 
-    let invalidatedTokenState = false;
+    const firstUncachedLine = this.dirty[0]?.start ?? this.lines.length;
+    const wasWarm = this.dirty.length === 0;
+    const changesInReverse = changes.length === 1 ? changes :
+      [...changes].sort((a, b) => b.rangeOffset - a.rangeOffset);
+    let affectedCachedLine = false;
+    for (const change of changesInReverse) {
+      const start = change.range.start.line;
+      const oldEnd = change.range.end.line;
+      const newEnd = start + (change.text.match(/\r\n|[\r\n]/g)?.length ?? 0);
+      affectedCachedLine = affectedCachedLine || start < firstUncachedLine;
+      this.alignChange(start, oldEnd, newEnd);
+    }
 
-    // Collect new pretties
-    const lineCount = this.document.lineCount;
-    let lineIdx: number;
-    for (
-      lineIdx = range.start.line;
-      lineIdx <= range.end.line || (invalidatedTokenState && lineIdx < lineCount);
-      ++lineIdx
-    ) {
-      const line = this.document.lineAt(lineIdx);
-      const { invalidated: invalidated } = this.refreshTokensOnLine(line);
-      invalidatedTokenState = invalidated;
+    if (this.lines.length !== this.document.lineCount) {
+      this.refresh();
+      return;
+    }
+
+    this.mergeDirtyRanges();
+    this.version = this.document.version;
+    if (wasWarm) {
+      this.warmSlice();
+    } else {
+      if (affectedCachedLine) this.warmSlice(this.dirty[0].start);
+      this.scheduleWarmup();
     }
   }
 
-  private applyChanges(changes: readonly vscode.TextDocumentContentChangeEvent[]) {
-    const sortedChanges = [...changes].sort((change1, change2) =>
-      change1.range.start.isAfter(change2.range.start) ? -1 : 1
-    );
-    for (const change of sortedChanges) {
-      try {
-        const delta = textUtil.toRangeDelta(change.range, change.text);
+  private alignChange(start: number, oldEnd: number, newEnd: number) {
+    const delta = newEnd - oldEnd;
+    // Keep the old ending state at the end of the replacement for comparison.
+    // Entries after it still represent the same lines, now at their new indexes.
+    if (delta > SPLICE_INSERT_LIMIT) {
+      this.lines = this.lines.slice(0, oldEnd).concat(new Array(delta), this.lines.slice(oldEnd));
+    } else if (delta > 0) {
+      this.lines.splice(oldEnd, 0, ...new Array(delta));
+    } else if (delta < 0) {
+      this.lines.splice(newEnd, -delta);
+    }
 
-        if (delta.linesDelta < 0) {
-          let deleteStart = delta.start.line + 1 + delta.linesDelta;
-          if (deleteStart < 0) {
-            return this.refresh();
-          }
-          this.grammarState.splice(deleteStart, -delta.linesDelta);
-        } else if (delta.linesDelta > 0) {
-          this.grammarState.splice(
-            delta.start.line,
-            0,
-            ...Array(delta.linesDelta).fill(tm.INITIAL)
-          );
-        }
-
-        if (this.grammarState.length != this.document.lineCount) {
-          return this.refresh();
-        }
-
-        const editRange = textUtil.rangeDeltaNewRange(delta);
-        this.reparsePretties(editRange);
-      } catch (e) {
-        console.error(e);
+    for (const range of this.dirty) {
+      if (range.end < start) continue;
+      if (range.start > oldEnd) {
+        range.start += delta;
+        range.end += delta;
+      } else {
+        range.start = Math.min(range.start, start);
+        range.end = Math.max(range.end + delta, newEnd);
       }
     }
+    this.dirty.push({ start, end: newEnd });
   }
 
-  private onChangeDocument(event: vscode.TextDocumentChangeEvent) {
-    this.applyChanges(event.contentChanges);
+  private mergeDirtyRanges() {
+    if (this.dirty.length < 2) return;
+    this.dirty.sort((a, b) => a.start - b.start);
+    const merged: LineRange[] = [];
+    for (const range of this.dirty) {
+      const previous = merged[merged.length - 1];
+      if (previous && range.start <= previous.end + 1) {
+        previous.end = Math.max(previous.end, range.end);
+      } else {
+        merged.push(range);
+      }
+    }
+    this.dirty = merged;
   }
 
-  public refresh() {
-    this.grammarState = [];
-    const docRange = new vscode.Range(0, 0, this.document.lineCount, 0);
-    this.reparsePretties(docRange);
+  private tokenizeNextLine() {
+    const range = this.dirty[0];
+    const index = range.start;
+    const old = this.lines[index];
+    const previousState = index > 0 ? this.lines[index - 1].ruleStack : null;
+    const current = this.grammar.tokenizeLine(this.document.lineAt(index).text, previousState);
+    this.lines[index] = current;
+
+    if (index < range.end) {
+      range.start++;
+      return;
+    }
+    const downstream = index + 1;
+    if (downstream < this.lines.length &&
+        this.dirty[1]?.start !== downstream &&
+        (!old || !current.ruleStack.equals(old.ruleStack))) {
+      range.start = range.end = downstream;
+    } else {
+      this.dirty.shift();
+    }
+  }
+
+  private warmSlice(through = this.lines.length - 1) {
+    if (this.version !== this.document.version) return;
+    const deadline = Date.now() + WARMUP_BUDGET_MS;
+    for (let count = 0; count < WARMUP_LINE_LIMIT && this.dirty[0]?.start <= through; count++) {
+      this.tokenizeNextLine();
+      if (Date.now() >= deadline) break;
+    }
+    this.scheduleWarmup();
+  }
+
+  private scheduleWarmup() {
+    if (this.warmup || !this.dirty.length) return;
+    this.warmup = setImmediate(() => {
+      this.warmup = undefined;
+      try {
+        this.warmSlice();
+      } catch (error) {
+        console.error('HyperScopes: Unable to warm document scopes.', error);
+      }
+    });
   }
 }

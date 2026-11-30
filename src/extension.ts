@@ -18,8 +18,12 @@ const vscodeOnigurumaLib = oniguruma.loadWASM(wasmBin).then(() => {
   };
 });
 
-/** Tracks all documents that substitutions are being applied to */
-let documents = new Map<vscode.Uri, DocumentController>();
+type DocumentStatus =
+  | { kind: 'loading' }
+  | { kind: 'no-grammar' }
+  | { kind: 'ready'; controller: DocumentController };
+
+const documents = new Map<vscode.TextDocument, DocumentStatus>();
 
 export let registry: tm.Registry;
 
@@ -68,23 +72,30 @@ export function activate(context: vscode.ExtensionContext): api.HScopesAPI {
 
   context.subscriptions.push(vscode.workspace.onDidOpenTextDocument(openDocument));
   context.subscriptions.push(vscode.workspace.onDidCloseTextDocument(closeDocument));
+  // Register before grammar loading so dependent extensions see edits applied
+  // to the cache before their own document change listeners run.
+  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(({ document, contentChanges }) => {
+    const status = documents.get(document);
+    if (status?.kind === 'ready') status.controller.applyChanges(contentChanges);
+  }));
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(warmActiveEditor));
 
   reloadGrammar();
 
   const api: api.HScopesAPI = {
     reloadScope(document: vscode.TextDocument): boolean {
-      const prettyDoc = documents.get(document.uri);
-      if (prettyDoc) {
-        prettyDoc.refresh();
+      const status = documents.get(document);
+      if (status?.kind === 'ready') {
+        status.controller.refresh();
         return true;
       }
       return false;
     },
     getScopeAt(document: vscode.TextDocument, position: vscode.Position): api.Token | null {
       try {
-        const prettyDoc = documents.get(document.uri);
-        if (prettyDoc) {
-          return prettyDoc.getScopeAt(position);
+        const status = documents.get(document);
+        if (status?.kind === 'ready') {
+          return status.controller.getScopeAt(position);
         }
       } catch (err) {}
       return null;
@@ -174,35 +185,48 @@ const blacklist = [
 ];
 
 async function openDocument(doc: vscode.TextDocument) {
-  for (let entry of blacklist) {
-    if (doc.fileName.startsWith(entry)) return;
+  if (documents.has(doc) || doc.isClosed) return;
+
+  const scopeName = registry && !blacklist.some((entry) => doc.fileName.startsWith(entry))
+    ? getLanguageScopeName(doc.languageId)
+    : undefined;
+  if (!scopeName) {
+    documents.set(doc, { kind: 'no-grammar' });
+    return;
   }
 
+  const loading: DocumentStatus = { kind: 'loading' };
+  documents.set(doc, loading);
   try {
-    const prettyDoc = documents.get(doc.uri);
-    if (prettyDoc) {
-      prettyDoc.refresh();
-    } else if (registry) {
-      const scopeName = getLanguageScopeName(doc.languageId);
-      if (scopeName) {
-        const grammar = await registry.loadGrammar(scopeName);
-        documents.set(doc.uri, new DocumentController(doc, grammar));
+    const grammar = await registry.loadGrammar(scopeName);
+    if (documents.get(doc) !== loading || doc.isClosed) return;
+    if (grammar) {
+      const controller = new DocumentController(doc, grammar);
+      documents.set(doc, { kind: 'ready', controller });
+      if (vscode.window.activeTextEditor?.document === doc) {
+        warmActiveEditor(vscode.window.activeTextEditor);
       }
+      return;
     }
   } catch (err) {}
+  if (documents.get(doc) === loading) documents.set(doc, { kind: 'no-grammar' });
+}
+
+function warmActiveEditor(editor: vscode.TextEditor | undefined) {
+  if (!editor) return;
+  const status = documents.get(editor.document);
+  if (status?.kind === 'ready') status.controller.warmForCursor(editor.selection.active.line);
 }
 
 function closeDocument(doc: vscode.TextDocument) {
-  const prettyDoc = documents.get(doc.uri);
-  if (prettyDoc) {
-    prettyDoc.dispose();
-    documents.delete(doc.uri);
-  }
+  const status = documents.get(doc);
+  if (status?.kind === 'ready') status.controller.dispose();
+  documents.delete(doc);
 }
 
 function unloadDocuments() {
-  for (const prettyDoc of documents.values()) {
-    prettyDoc.dispose();
+  for (const status of documents.values()) {
+    if (status.kind === 'ready') status.controller.dispose();
   }
   documents.clear();
 }
