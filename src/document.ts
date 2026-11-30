@@ -48,6 +48,17 @@ export class DocumentController implements vscode.Disposable {
     position = this.document.validatePosition(position);
     // Keep the synchronous API usable even if a caller reaches a cold line.
     while (this.dirty[0]?.start <= position.line) this.tokenizeNextLine();
+    return this.readToken(position);
+  }
+
+  getCachedScopeAt(position: vscode.Position): api.Token | null | undefined {
+    if (this.version !== this.document.version) return undefined;
+    position = this.document.validatePosition(position);
+    if (this.dirty[0]?.start <= position.line) return undefined;
+    return this.readToken(position);
+  }
+
+  private readToken(position: vscode.Position): api.Token | null {
     const tokens = this.lines[position.line].tokens;
     const token = tokens.find((item) =>
       item.startIndex <= position.character && position.character < item.endIndex

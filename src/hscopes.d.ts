@@ -38,9 +38,17 @@ export interface Token {
   scopes: string[];
 }
 
+export type ScopeLookupResult =
+  | { status: 'ready'; token: Token }
+  | { status: 'no-grammar' }
+  | { status: 'pending' };
+
 export interface HScopesAPI {
   reloadScope(document: vscode.TextDocument): boolean;
+  /** Look up a token synchronously, warming through the requested line when needed. */
   getScopeAt(document: vscode.TextDocument, position: vscode.Position): Token | null;
+  /** A cache-only lookup that reports pending while the grammar or current tokens are loading. */
+  getScopeAtResult(document: vscode.TextDocument, position: vscode.Position): ScopeLookupResult;
   getGrammar(scopeName: string): Promise<IGrammar | null>;
   getScopeForLanguage(language: string): string | null;
 }

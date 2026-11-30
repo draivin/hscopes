@@ -100,6 +100,16 @@ export function activate(context: vscode.ExtensionContext): api.HScopesAPI {
       } catch (err) {}
       return null;
     },
+    getScopeAtResult(document: vscode.TextDocument, position: vscode.Position): api.ScopeLookupResult {
+      const status = documents.get(document);
+      if (status?.kind === 'no-grammar' || document.isClosed) return { status: 'no-grammar' };
+      if (!status || status.kind === 'loading') return { status: 'pending' };
+
+      const token = status.controller.getCachedScopeAt(position);
+      if (token === undefined) return { status: 'pending' };
+      if (token === null) return { status: 'no-grammar' };
+      return { status: 'ready', token };
+    },
     getScopeForLanguage(language: string): string | null {
       return getLanguageScopeName(language) || null;
     },
