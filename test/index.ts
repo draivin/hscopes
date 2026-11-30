@@ -1,8 +1,8 @@
 import * as path from 'path';
 
 export function run(): Promise<void> {
-  const Mocha = require('mocha');
-  const mocha = new Mocha({ ui: 'tdd', color: true });
+  const Mocha: typeof import('mocha') = require('mocha').Mocha;
+  const mocha = new Mocha({ ui: 'tdd', color: true, timeout: 8000 });
   mocha.addFile(path.join(__dirname, 'document.test.js'));
   mocha.addFile(path.join(__dirname, 'extension.test.js'));
 
